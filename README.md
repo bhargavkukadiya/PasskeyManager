@@ -20,7 +20,7 @@ Handles registration, explicit sign-in, and passive AutoFill (Conditional UI) wi
 - 🚫 **Leak-Free Cancellation**: Cancelling the calling `Task` cancels a pending authorization and throws `CancellationError`. A successful authorization that wins the cancellation race is still returned.
 - 🎯 **Credential Filtering**: `excludedCredentialIDs` on registration and `allowedCredentialIDs` on sign-in map to WebAuthn's `excludeCredentials` / `allowCredentials`.
 - 🌐 **Built-in Base64URL (RFC 4648 §5)**: Native encoding/decoding and convenience properties on result payloads for direct WebAuthn JSON interoperability.
-- 🪟 **Smart Window Presentation Anchoring**: Automatically detects active foreground scenes on Stage Manager, multi-window iPadOS, and visionOS.
+- 🪟 **Window Presentation Anchoring**: `keyWindowAnchor()` finds the foreground window for you. Apps with several windows open at once can pass the exact scene with `keyWindowAnchor(in:)`.
 - 🪶 **Zero Dependencies**: Pure Apple platform framework integration (`AuthenticationServices`).
 
 ---
@@ -29,6 +29,7 @@ Handles registration, explicit sign-in, and passive AutoFill (Conditional UI) wi
 
 - **Platforms**: iOS 16.0+, macOS 13.0+, visionOS 1.0+ (enforced via `@available`)
   - *Note:* AutoFill / Conditional UI is supported on iOS and visionOS. On macOS and Mac Catalyst, button-triggered passkey sign-in is used.
+  - *Note:* `PasskeyManager` isn't available on tvOS or watchOS. A package that also targets them can still depend on this one: only `Base64URL`, `PasskeyCapability`, `PasskeyError` and the result types are compiled there, so wrap uses of `PasskeyManager` in `#if os(iOS) || os(macOS) || os(visionOS)`.
 - **Toolchain**: Xcode 16+, Swift 6 language mode
 - **Domain**: An HTTPS domain you control hosting an `apple-app-site-association` file
 - **Server**: Any standard WebAuthn-compliant backend
@@ -41,12 +42,12 @@ Handles registration, explicit sign-in, and passive AutoFill (Conditional UI) wi
 
 Add the dependency to your `Package.swift`:
 
-These examples target `2.0.0`, which includes breaking API changes. If you're upgrading from `1.0.0`, follow the [migration guide](#migrating-from-100-to-200).
+These examples target `3.0.0`, which includes breaking API changes. If you're upgrading from `2.0.0`, follow the [migration guide](#migrating-from-200-to-300). From `1.0.0`, follow [that version's guide](#migrating-from-100-to-200) as well.
 
 **Option 1: Tagged release**
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bhargavkukadiya/PasskeyManager.git", from: "2.0.0")
+    .package(url: "https://github.com/bhargavkukadiya/PasskeyManager.git", from: "3.0.0")
 ]
 ```
 
@@ -68,6 +69,17 @@ dependencies: [
 Alternatively, you can drag and drop `Sources/PasskeyManager/PasskeyManager.swift` directly into your Xcode project.
 
 With a lower deployment target, guard calls to `PasskeyManager` with `if #available(iOS 16.0, macOS 13.0, visionOS 1.0, *)`. `PasskeyCapability.isSupported` reports OS availability only; it doesn't check saved passkeys, credential provider setup, or Associated Domains configuration.
+
+### Migrating from 2.0.0 to 3.0.0
+
+- `signIn(...)` and `beginAutoFillAssistedSignIn(...)` accept `userVerification:`, defaulting to `.preferred` as before.
+- `keyWindowAnchor(in:)` returns the window of a specific `UIWindowScene`.
+- `beginAutoFillAssistedSignIn(...)` throws `PasskeyError.cancelled` without starting if a `signIn(...)` or `register(...)` request is still pending. Start AutoFill again when that request finishes.
+- Empty challenge, user ID and credential ID strings now throw `.invalidChallenge`, `.invalidUserID` and `.invalidCredentialID`.
+- `Base64URL.decode(_:)` returns `nil` for surplus padding, such as `"=="` or `"YWJj=="`.
+- On macOS, `keyWindowAnchor()` no longer returns the window behind a menu bar icon, so it can be `nil` in a menu bar app with no window open.
+- Ordinary calls need no changes, but the new parameter and overload change some names. A protocol that `PasskeyManager` conforms to, or a method reference such as `signIn(relyingPartyIdentifier:challenge:...)`, needs the `userVerification:` label added, and a bare `PasskeyManager.keyWindowAnchor` reference needs an explicit type.
+- The package compiles on tvOS and watchOS, without `PasskeyManager` itself.
 
 ### Migrating from 1.0.0 to 2.0.0
 
@@ -136,6 +148,14 @@ sequenceDiagram
 
 Call `PasskeyManager` and its window helper from the main actor, for example from SwiftUI UI code or an `@MainActor` function. The examples use an app-defined `api` client and decoded server responses; replace them with your backend integration.
 
+**Apps with several windows:** when more than one of your app's windows is in the foreground (Split View, Stage Manager, visionOS), `keyWindowAnchor()` can't tell which one the user is signing in from. Pass that view's own window instead, or look it up from its scene:
+
+```swift
+// In the sign-in view controller
+guard let scene = view.window?.windowScene,
+      let anchor = PasskeyManager.keyWindowAnchor(in: scene) else { return }
+```
+
 ### Registration (Creating a Passkey)
 
 Pass the Base64URL strings received from your backend directly:
@@ -171,6 +191,7 @@ guard let anchor = PasskeyManager.keyWindowAnchor() else { return }
 let result = try await PasskeyManager.shared.signIn(
     relyingPartyIdentifier: "example.com",
     challengeBase64URL: serverResponse.challenge,
+    userVerification: .preferred, // Optional: match your server's userVerification value
     anchor: anchor
 )
 
@@ -230,20 +251,23 @@ TextField("Username", text: $username)
     } catch is CancellationError {
         // View disappeared or Task cancelled — ignore
     } catch PasskeyError.cancelled {
-        // Superseded by an explicit signIn/register, or cancelAutoFillAssistedSignIn()
+        // Superseded by an explicit signIn/register or cancelAutoFillAssistedSignIn(),
+        // or the user backed out of the suggested passkey
     } catch {
         // Handle error
     }
 }
 ```
 
-`signIn(...)` and `register(...)` cancel any in-flight AutoFill request before showing their sheet. AutoFill isn't restarted automatically, so start it again if the user comes back to the username field.
+`signIn(...)` and `register(...)` cancel any in-flight AutoFill request before showing their sheet, and AutoFill can't start until that sheet is finished: calling `beginAutoFillAssistedSignIn(...)` earlier throws `.cancelled`. AutoFill isn't restarted automatically, so start it again if the user comes back to the username field. The complete example below shows one way to do that.
 
 ---
 
 ## 📱 4. Complete SwiftUI Example (iOS / visionOS)
 
 This example uses the iOS / visionOS AutoFill API. On macOS and Mac Catalyst, use explicit `signIn(...)` instead; a runtime capability check cannot make the AutoFill method available there. Supply your own `api` client; here `fetchSignInChallenge()` returns a Base64URL string and `completeSignIn(assertion:)` verifies the assertion with your server.
+
+The example assumes one sign-in window. `PasskeyManager` runs a single AutoFill request for the whole app, so if several windows can show this screen, remove the automatic restart in the `.cancelled` branch of `performAutoFillSignIn()`: a window whose request was superseded by another window would take AutoFill back. Restart it when the user returns to that window's username field instead.
 
 ```swift
 import SwiftUI
@@ -252,7 +276,12 @@ import PasskeyManager
 struct SignInView: View {
     @State private var username = ""
     @State private var statusMessage = ""
-    /// Bumped to restart AutoFill after the explicit sheet cancels it.
+    /// True while the button's sign-in is running.
+    @State private var isSigningIn = false
+    @State private var signInTask: Task<Void, Never>?
+    /// True while the server checks a passkey the user picked from AutoFill.
+    @State private var isVerifyingAutoFill = false
+    /// Bumped to restart AutoFill after its request has ended.
     @State private var autoFillAttempt = 0
 
     var body: some View {
@@ -265,8 +294,15 @@ struct SignInView: View {
                         .textInputAutocapitalization(.never)
 
                     Button("Sign In with Passkey") {
-                        Task { await performExplicitSignIn() }
+                        // A second tap can arrive before the button is redrawn as disabled.
+                        guard !isSigningIn, !isVerifyingAutoFill else { return }
+                        isSigningIn = true
+                        signInTask = Task {
+                            await performExplicitSignIn()
+                            isSigningIn = false
+                        }
                     }
+                    .disabled(isSigningIn || isVerifyingAutoFill)
                 }
 
                 if !statusMessage.isEmpty {
@@ -282,6 +318,8 @@ struct SignInView: View {
             .task(id: autoFillAttempt) {
                 await performAutoFillSignIn()
             }
+            // The button's Task isn't tied to the view, so cancel it here.
+            .onDisappear { signInTask?.cancel() }
         }
     }
 
@@ -297,12 +335,14 @@ struct SignInView: View {
             try await api.completeSignIn(assertion: assertion)
             statusMessage = "Signed in successfully!"
         } catch is CancellationError {
-            // The calling Task was cancelled
+            // View disappeared
         } catch PasskeyError.cancelled {
             // User cancelled — no need to show an alert.
             // signIn(...) cancelled AutoFill, so start it again.
             autoFillAttempt += 1
         } catch {
+            // URLSession reports a cancelled Task as URLError.cancelled
+            guard !Task.isCancelled else { return }
             statusMessage = "Sign-in error: \(error.localizedDescription)"
             autoFillAttempt += 1
         }
@@ -311,21 +351,36 @@ struct SignInView: View {
     private func performAutoFillSignIn() async {
         guard PasskeyCapability.isAutoFillSupported,
               let anchor = PasskeyManager.keyWindowAnchor() else { return }
+        var requestStart = ContinuousClock.now
+        defer { isVerifyingAutoFill = false }
         do {
             let challenge = try await api.fetchSignInChallenge()
+            requestStart = .now
             let assertion = try await PasskeyManager.shared.beginAutoFillAssistedSignIn(
                 relyingPartyIdentifier: "example.com",
                 challengeBase64URL: challenge,
                 anchor: anchor
             )
+            isVerifyingAutoFill = true
             try await api.completeSignIn(assertion: assertion)
             statusMessage = "AutoFill sign-in successful!"
         } catch is CancellationError {
             // View disappeared
-        } catch PasskeyError.cancelled, PasskeyError.noCredentialsAvailable {
-            // Superseded by the button, or nothing to offer — expected during AutoFill
+        } catch PasskeyError.cancelled {
+            // If the button took over, performExplicitSignIn() restarts AutoFill.
+            // Otherwise the user backed out of the suggested passkey, so offer it
+            // again. Ignoring requests that end at once avoids a retry loop.
+            if !isSigningIn, requestStart.duration(to: .now) > .seconds(1) {
+                autoFillAttempt += 1
+            }
+        } catch PasskeyError.noCredentialsAvailable {
+            // Nothing to offer — expected during AutoFill
         } catch {
+            // URLSession reports a cancelled Task as URLError.cancelled
+            guard !Task.isCancelled else { return }
             statusMessage = "Sign-in error: \(error.localizedDescription)"
+            // Only retry after a user action, so a persistent failure can't loop.
+            if isVerifyingAutoFill { autoFillAttempt += 1 }
         }
     }
 }
@@ -342,7 +397,8 @@ struct SignInView: View {
 | `PasskeyManager.shared.beginAutoFillAssistedSignIn(...)` | Passive AutoFill request tied to QuickType bar (iOS/visionOS) |
 | `PasskeyManager.shared.cancelAutoFillAssistedSignIn()` | Cancels an in-flight AutoFill request |
 | `PasskeyManager.keyWindowAnchor()` | Retrieves a presentation window. On iOS, Mac Catalyst and visionOS it must be in a foreground scene, and the helper is unavailable in app extensions there |
-| `PasskeyCapability.isSupported` | Checks OS passkey support from pre-iOS 16 code. Only useful with the manual drop-in: via SPM the package already requires iOS 16 / macOS 13, so it's always `true` |
+| `PasskeyManager.keyWindowAnchor(in:)` | Retrieves the presentation window of a specific foreground `UIWindowScene`, for apps with several windows (iOS, Mac Catalyst, visionOS) |
+| `PasskeyCapability.isSupported` | Checks OS passkey support from pre-iOS 16 code. Mostly useful with the manual drop-in: via SPM the package already requires iOS 16 / macOS 13 / visionOS 1, so it's always `true` there. Always `false` on tvOS and watchOS |
 | `PasskeyCapability.isAutoFillSupported` | Checks OS/platform availability of this library's AutoFill flow; doesn't check whether any credentials exist |
 | `Base64URL.encode(_:)` / `.decode(_:)` | Encodes/decodes between `Data` and RFC 4648 §5 Base64URL |
 | `PasskeyRegistrationResult` | Registration output payload with `Data` and `Base64URL` accessors |
@@ -355,17 +411,19 @@ struct SignInView: View {
 
 Task cancellation and user dismissal are separate outcomes. Once input has been decoded, a cancelled request throws `CancellationError`; a failure callback racing with task cancellation also becomes `CancellationError`. If a successful authorization reaches the coordinator before cancellation completes, the result is returned. `signIn(...)` and `register(...)` do not restart AutoFill after cancelling it.
 
+Your own networking code may report cancellation differently: `URLSession` throws `URLError(.cancelled)`, not `CancellationError`. Check `Task.isCancelled` in your general `catch` before showing an error.
+
 | Error | Typical Cause | Recommended Action |
 |---|---|---|
 | `CancellationError` | The calling `Task` was cancelled (e.g. the view disappeared) | Ignore silently |
-| `.cancelled` | User dismissed the sheet; **or** `preferImmediatelyAvailableCredentials: true` found no passkey on this device; **or** an AutoFill request was superseded | With `preferImmediatelyAvailableCredentials`, fall back to your password form; otherwise ignore |
+| `.cancelled` | User dismissed the sheet; **or** `preferImmediatelyAvailableCredentials: true` found no passkey on this device; **or** an AutoFill request was superseded, or not started because a modal request was pending | With `preferImmediatelyAvailableCredentials`, fall back to your password form; otherwise ignore |
 | `.noCredentialsAvailable` | The system didn't handle the request (`ASAuthorizationError.notHandled`) | Fall back to another sign-in method |
 | `.unexpectedCredentialType` | Authorization returned an unexpected credential type | Log diagnostic error |
 | `.missingAttestationObject` | Registration response lacked attestation data | Check authenticator configuration |
 | `.credentialAlreadyRegistered` | Registration matched one of `excludedCredentialIDs` | Tell the user they already have a passkey |
-| `.invalidChallenge` | Failed to Base64URL-decode server challenge | Verify backend challenge encoding |
-| `.invalidUserID` | Failed to Base64URL-decode server user handle | Verify backend user ID encoding |
-| `.invalidCredentialID` | Failed to Base64URL-decode an allowed/excluded credential ID | Verify backend credential ID encoding |
+| `.invalidChallenge` | Server challenge was empty or not valid Base64URL | Verify backend challenge encoding |
+| `.invalidUserID` | Server user handle was empty or not valid Base64URL | Verify backend user ID encoding |
+| `.invalidCredentialID` | An allowed/excluded credential ID was empty or not valid Base64URL | Verify backend credential ID encoding |
 | `.underlying(error)` | Any other error, e.g. an `ASAuthorizationError` with code `.failed` (often an Associated Domains misconfiguration) | Inspect `error` — cast to `ASAuthorizationError` to check its `code` |
 
 ---
@@ -378,7 +436,13 @@ Run the package's unit tests on macOS with Xcode selected as the active develope
 swift test
 ```
 
-These tests cover Base64URL conversion, result payloads, error mapping, and coordinator cancellation. They simulate delegate callbacks and do not perform a live passkey ceremony or validate Associated Domains.
+The AutoFill tests only run on iOS or visionOS, so run them in a simulator as well:
+
+```sh
+xcodebuild test -scheme PasskeyManager -destination "platform=iOS Simulator,name=<simulator name>"
+```
+
+These tests cover Base64URL conversion, input validation, result payloads, error mapping, request options, window selection, AutoFill/modal ordering, and coordinator cancellation. They simulate delegate callbacks and do not perform a live passkey ceremony or validate Associated Domains.
 
 - **Physical Device**: Verify registration, explicit sign-in, AutoFill, and cancellation on a physical device with your backend and Associated Domains configured. For iCloud Keychain passkeys, sign in to iCloud with two-factor authentication and turn on iCloud Keychain on the test device. See [Apple's guide to using passkeys on iPhone](https://support.apple.com/guide/iphone/iphf538ea8d0/ios).
 - **Resetting Test Passkeys**: On iOS / iPadOS 18+ use the **Passwords** app; on iOS / iPadOS 17 or earlier use **Settings** → **Passwords**. Find the test account and delete its passkey. See [Apple's password and passkey management instructions](https://support.apple.com/104955).
