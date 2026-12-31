@@ -49,18 +49,24 @@
 //  #endif
 //  ─────────────────────────────────────────────────────────────────────
 
-import AuthenticationServices
 import Foundation
 
-#if canImport(UIKit) && !os(watchOS)
+// `PasskeyManager` itself exists only on these platforms. Everything outside
+// this condition is plain Foundation code that also compiles on tvOS and
+// watchOS, so a multi-platform package can depend on this one.
+#if os(iOS) || os(macOS) || os(visionOS)
+import AuthenticationServices
+
+#if canImport(UIKit)
 import UIKit
-#elseif canImport(AppKit)
+#else
 import AppKit
+#endif
 #endif
 
 // MARK: - Capability check
 
-/// Whether platform passkeys are supported on this OS version.
+/// Whether `PasskeyManager` is supported on this platform and OS version.
 ///
 /// This lives outside `PasskeyManager` deliberately: `PasskeyManager` itself
 /// is `@available(iOS 16.0, macOS 13.0, visionOS 1.0, *)`, so any call site that can
@@ -75,12 +81,18 @@ import AppKit
 /// matters when this file is dropped into a project with a lower deployment
 /// target. These checks only report API availability, not saved credentials,
 /// credential provider setup, or Associated Domains configuration.
+///
+/// Always `false` on tvOS and watchOS, where `PasskeyManager` doesn't exist.
 public enum PasskeyCapability {
     public static var isSupported: Bool {
+        #if os(iOS) || os(macOS) || os(visionOS)
         if #available(iOS 16.0, macOS 13.0, visionOS 1.0, *) {
             return true
         }
         return false
+        #else
+        return false
+        #endif
     }
 
     /// Whether AutoFill-assisted sign-in (Conditional UI) is supported on this platform and OS version.
@@ -105,22 +117,25 @@ public enum Base64URL: Sendable {
     /// Decodes a Base64URL string. Trailing `=` padding is optional, since
     /// WebAuthn omits it. Returns `nil` for anything else — including the
     /// standard-Base64 `+` and `/` characters, which mean the server used the
-    /// wrong alphabet.
+    /// wrong alphabet, and more padding than the payload calls for. An empty
+    /// string decodes to empty `Data`.
     public static func decode(_ string: String) -> Data? {
         guard !string.contains(where: { $0 == "+" || $0 == "/" }) else {
             return nil
         }
-        var base64 = string
+        let payload = string.prefix(while: { $0 != "=" })
+        let padding = string.dropFirst(payload.count)
+        let remainder = payload.count % 4
+        // A single remainder character cannot form a valid Base64 payload.
+        guard remainder != 1 else { return nil }
+        let paddingNeeded = remainder == 0 ? 0 : 4 - remainder
+        guard padding.count <= paddingNeeded, padding.allSatisfy({ $0 == "=" }) else {
+            return nil
+        }
+        let base64 = payload
             .replacingOccurrences(of: "-", with: "+")
             .replacingOccurrences(of: "_", with: "/")
-        let paddingNeeded = base64.count % 4
-        if paddingNeeded == 1 {
-            // A single remainder character cannot form a valid Base64 payload.
-            return nil
-        } else if paddingNeeded > 1 {
-            base64.append(String(repeating: "=", count: 4 - paddingNeeded))
-        }
-        return Data(base64Encoded: base64)
+        return Data(base64Encoded: base64 + String(repeating: "=", count: paddingNeeded))
     }
 
     /// Encodes `data` as unpadded Base64URL, as WebAuthn expects.
@@ -150,7 +165,8 @@ public enum PasskeyError: LocalizedError, Sendable {
     ///   passkey on this device, in which case no sheet was shown — fall back
     ///   to your password form;
     /// - an AutoFill request being superseded by another request or by
-    ///   `cancelAutoFillAssistedSignIn()`.
+    ///   `cancelAutoFillAssistedSignIn()`, or not being started because a
+    ///   `signIn` / `register` request was still pending.
     case cancelled
     /// The system didn't handle the request (`ASAuthorizationError.Code.notHandled`),
     /// e.g. no credential provider could satisfy it. Fall back to another
@@ -164,11 +180,14 @@ public enum PasskeyError: LocalizedError, Sendable {
     /// credential provider (e.g. iCloud Keychain, possibly synced from
     /// another device) already holds a passkey for the account.
     case credentialAlreadyRegistered
-    /// The server-supplied challenge string could not be Base64URL-decoded.
+    /// The server-supplied challenge string was empty or could not be
+    /// Base64URL-decoded.
     case invalidChallenge
-    /// The server-supplied user identifier could not be Base64URL-decoded.
+    /// The server-supplied user identifier was empty or could not be
+    /// Base64URL-decoded.
     case invalidUserID
-    /// A server-supplied credential ID string could not be Base64URL-decoded.
+    /// A server-supplied credential ID string was empty or could not be
+    /// Base64URL-decoded.
     case invalidCredentialID
     /// Any other error, preserved so callers can inspect it — typically an
     /// `ASAuthorizationError` whose `code` is e.g. `.failed`,
@@ -261,19 +280,19 @@ public struct PasskeyAssertionResult: Sendable {
     }
 }
 
+#if os(iOS) || os(macOS) || os(visionOS)
+
 // MARK: - Delegate bridge
 
 /// Bridges the callback-based `ASAuthorizationControllerDelegate` API to
 /// `async`/`await`. A fresh instance is created per request so overlapping
 /// or repeated calls never share mutable state.
 ///
-/// The protocol requirements are legacy Objective-C APIs that predate Swift
-/// concurrency and are not annotated `@MainActor`. Rather than suppress
-/// isolation checking at the conformance site, the requirements below are
-/// kept `nonisolated` and hop back onto the main actor with
-/// `MainActor.assumeIsolated`, which is safe here because
-/// `ASAuthorizationController` always delivers its callbacks on the main
-/// thread.
+/// Recent SDKs mark both delegate protocols `@MainActor`, but that depends on
+/// the Xcode version used to build. Keeping the requirements below
+/// `nonisolated` and entering the main actor with `MainActor.assumeIsolated`
+/// compiles either way, and is safe because `ASAuthorizationController`
+/// delivers its callbacks on the main thread.
 @available(iOS 16.0, macOS 13.0, visionOS 1.0, *)
 @MainActor
 final class PasskeyAuthorizationCoordinator: NSObject,
@@ -410,6 +429,30 @@ final class PasskeyAuthorizationCoordinator: NSObject,
     }
 }
 
+/// Hands a configured controller to the system. Tests substitute their own
+/// closures so requests can be observed without showing any UI.
+@available(iOS 16.0, macOS 13.0, visionOS 1.0, *)
+@MainActor
+struct PasskeyRequestStarter {
+    var modal: (ASAuthorizationController, ASAuthorizationController.RequestOptions) -> Void
+    #if (os(iOS) && !targetEnvironment(macCatalyst)) || os(visionOS)
+    var autoFill: (ASAuthorizationController) -> Void
+    var cancelAutoFill: (ASAuthorizationController) -> Void
+    #endif
+
+    static var system: PasskeyRequestStarter {
+        #if (os(iOS) && !targetEnvironment(macCatalyst)) || os(visionOS)
+        PasskeyRequestStarter(
+            modal: { $0.performRequests(options: $1) },
+            autoFill: { $0.performAutoFillAssistedRequests() },
+            cancelAutoFill: { $0.cancel() }
+        )
+        #else
+        PasskeyRequestStarter(modal: { $0.performRequests(options: $1) })
+        #endif
+    }
+}
+
 // MARK: - PasskeyManager
 
 /// Performs platform passkey requests on the main actor.
@@ -422,7 +465,14 @@ final class PasskeyAuthorizationCoordinator: NSObject,
 @MainActor
 public final class PasskeyManager {
 
-    public static let shared = PasskeyManager()
+    public static let shared = PasskeyManager(starter: .system)
+
+    private let starter: PasskeyRequestStarter
+
+    /// How many `signIn` / `register` requests are waiting on the system. A
+    /// count rather than a flag, because nothing stops an app from overlapping
+    /// them and AutoFill has to stay off until the last one finishes.
+    private var pendingModalRequests = 0
 
     #if (os(iOS) && !targetEnvironment(macCatalyst)) || os(visionOS)
     /// Kept so an in-flight AutoFill request can be cancelled, e.g. when the
@@ -430,7 +480,10 @@ public final class PasskeyManager {
     private var autoFillController: ASAuthorizationController?
     #endif
 
-    private init() {}
+    /// Internal so tests can create isolated instances; apps use ``shared``.
+    init(starter: PasskeyRequestStarter) {
+        self.starter = starter
+    }
 
     // MARK: Registration
 
@@ -480,13 +533,7 @@ public final class PasskeyManager {
         }
         #endif
 
-        cancelAutoFillBeforeModalRequest()
-        let controller = ASAuthorizationController(authorizationRequests: [request])
-        let coordinator = PasskeyAuthorizationCoordinator(anchor: anchor)
-
-        let authorization = try await coordinator.perform(on: controller) {
-            controller.performRequests()
-        }
+        let authorization = try await performModalRequest(request, anchor: anchor)
 
         guard let credential = authorization.credential as? ASAuthorizationPlatformPublicKeyCredentialRegistration else {
             throw PasskeyError.unexpectedCredentialType
@@ -513,6 +560,9 @@ public final class PasskeyManager {
     ///     (WebAuthn `allowCredentials`) may be used to sign in — e.g. after
     ///     the user has typed a username. Leave empty to let the user pick
     ///     any passkey for the relying party.
+    ///   - userVerification: Whether biometric/passcode verification is
+    ///     requested, required, or skipped. Match the `userVerification`
+    ///     value in your server's sign-in options.
     ///   - preferImmediatelyAvailableCredentials: When `true`, the system
     ///     shows a sheet only if a matching passkey is immediately available
     ///     on this device (no QR code / nearby-device option). Any supplied
@@ -524,6 +574,7 @@ public final class PasskeyManager {
         relyingPartyIdentifier: String,
         challenge: Data,
         allowedCredentialIDs: [Data] = [],
+        userVerification: ASAuthorizationPublicKeyCredentialUserVerificationPreference = .preferred,
         anchor: ASPresentationAnchor,
         preferImmediatelyAvailableCredentials: Bool = false
     ) async throws -> PasskeyAssertionResult {
@@ -533,18 +584,13 @@ public final class PasskeyManager {
         request.allowedCredentials = allowedCredentialIDs.map(
             ASAuthorizationPlatformPublicKeyCredentialDescriptor.init(credentialID:)
         )
+        request.userVerificationPreference = userVerification
 
-        cancelAutoFillBeforeModalRequest()
-        let controller = ASAuthorizationController(authorizationRequests: [request])
-        let coordinator = PasskeyAuthorizationCoordinator(anchor: anchor)
-
-        let authorization = try await coordinator.perform(on: controller) {
-            if preferImmediatelyAvailableCredentials {
-                controller.performRequests(options: .preferImmediatelyAvailableCredentials)
-            } else {
-                controller.performRequests()
-            }
-        }
+        let authorization = try await performModalRequest(
+            request,
+            options: preferImmediatelyAvailableCredentials ? .preferImmediatelyAvailableCredentials : [],
+            anchor: anchor
+        )
 
         return try Self.assertionResult(from: authorization)
     }
@@ -566,23 +612,34 @@ public final class PasskeyManager {
     ///
     /// Throws ``PasskeyError/cancelled`` if the request is superseded by
     /// another AutoFill request, a `signIn` / `register` call, or
-    /// `cancelAutoFillAssistedSignIn()`. It isn't restarted automatically, so
-    /// call this again if the user returns to the sign-in field. Cancelling
+    /// `cancelAutoFillAssistedSignIn()`, or if a `signIn` / `register` call is
+    /// still pending when this is called, in which case nothing is started.
+    /// It isn't restarted automatically, so call this again once the modal
+    /// request has finished or the user returns to the sign-in field. Cancelling
     /// the enclosing `Task` throws `CancellationError` unless a successful
     /// authorization wins the cancellation race.
+    ///
+    /// `userVerification` works as it does for `signIn`.
     public func beginAutoFillAssistedSignIn(
         relyingPartyIdentifier: String,
         challenge: Data,
+        userVerification: ASAuthorizationPublicKeyCredentialUserVerificationPreference = .preferred,
         anchor: ASPresentationAnchor
     ) async throws -> PasskeyAssertionResult {
         try Task.checkCancellation()
+        // The modal request may have started while the caller was still
+        // fetching its challenge, when there was no AutoFill request to cancel.
+        guard pendingModalRequests == 0 else {
+            throw PasskeyError.cancelled
+        }
         let provider = ASAuthorizationPlatformPublicKeyCredentialProvider(relyingPartyIdentifier: relyingPartyIdentifier)
         let request = provider.createCredentialAssertionRequest(challenge: challenge)
+        request.userVerificationPreference = userVerification
 
         let controller = ASAuthorizationController(authorizationRequests: [request])
 
         // Cancel any existing in-flight AutoFill before starting a new one
-        autoFillController?.cancel()
+        cancelAutoFillAssistedSignIn()
         autoFillController = controller
 
         let coordinator = PasskeyAuthorizationCoordinator(anchor: anchor)
@@ -594,7 +651,7 @@ public final class PasskeyManager {
         }
 
         let authorization = try await coordinator.perform(on: controller) {
-            controller.performAutoFillAssistedRequests()
+            starter.autoFill(controller)
         }
 
         return try Self.assertionResult(from: authorization)
@@ -604,19 +661,36 @@ public final class PasskeyManager {
     /// to a password field or navigated away. Safe to call even if no
     /// AutoFill request is running.
     public func cancelAutoFillAssistedSignIn() {
-        autoFillController?.cancel()
+        let inFlight = autoFillController
         autoFillController = nil
+        inFlight.map(starter.cancelAutoFill)
     }
     #endif
 
     // MARK: Helpers
 
+    /// Presents `request` in the system passkey sheet.
+    ///
     /// Apple's guidance is to cancel a running AutoFill request before
     /// starting a modal one, so the two never compete for the same sheet.
-    private func cancelAutoFillBeforeModalRequest() {
+    /// `beginAutoFillAssistedSignIn` covers the opposite order by refusing to
+    /// start while a modal request is pending.
+    private func performModalRequest(
+        _ request: ASAuthorizationRequest,
+        options: ASAuthorizationController.RequestOptions = [],
+        anchor: ASPresentationAnchor
+    ) async throws -> ASAuthorization {
         #if (os(iOS) && !targetEnvironment(macCatalyst)) || os(visionOS)
         cancelAutoFillAssistedSignIn()
         #endif
+        pendingModalRequests += 1
+        defer { pendingModalRequests -= 1 }
+
+        let controller = ASAuthorizationController(authorizationRequests: [request])
+        let coordinator = PasskeyAuthorizationCoordinator(anchor: anchor)
+        return try await coordinator.perform(on: controller) {
+            starter.modal(controller, options)
+        }
     }
 
     private static func assertionResult(from authorization: ASAuthorization) throws -> PasskeyAssertionResult {
@@ -632,12 +706,16 @@ public final class PasskeyManager {
         )
     }
 
-    #if canImport(UIKit) && !os(watchOS) && !os(tvOS)
+    #if canImport(UIKit)
     /// Convenience for grabbing a foreground window as a presentation anchor.
-    /// Handles multi-scene environments (iPadOS Stage Manager / multitasking / visionOS)
-    /// by preferring foreground-active scenes, then foreground-inactive ones (e.g. during
+    /// Prefers foreground-active scenes, then foreground-inactive ones (e.g. during
     /// launch). Windows of backgrounded scenes are never returned, since the passkey
     /// sheet can't be shown from them.
+    ///
+    /// When several of the app's windows are in the foreground at once (Split
+    /// View, Stage Manager, visionOS), this can't know which one the user is
+    /// signing in from and may return any of them. Use ``keyWindowAnchor(in:)``
+    /// there, or pass the sign-in view's own window.
     ///
     /// Unavailable in app extensions, which can't reach `UIApplication.shared`;
     /// pass the extension's own window as the anchor instead.
@@ -657,12 +735,32 @@ public final class PasskeyManager {
         }
         return nil
     }
-    #elseif canImport(AppKit)
-    /// Convenience for grabbing the key or main window as a presentation anchor on macOS.
+
+    /// The window of `scene` to present from: its key window, or else its first
+    /// visible one. Returns `nil` if the scene is not in the foreground.
+    ///
+    /// Use this in apps that support multiple windows, passing the scene the
+    /// user is signing in from, e.g. `view.window?.windowScene`.
+    public static func keyWindowAnchor(in scene: UIWindowScene) -> ASPresentationAnchor? {
+        anchor(among: scene.windows, sceneState: scene.activationState)
+    }
+
+    /// The choice behind ``keyWindowAnchor(in:)``, separate because tests can't
+    /// create a `UIWindowScene`.
+    static func anchor(among windows: [UIWindow], sceneState: UIScene.ActivationState) -> UIWindow? {
+        guard sceneState == .foregroundActive || sceneState == .foregroundInactive else {
+            return nil
+        }
+        return windows.first(where: \.isKeyWindow) ?? windows.first(where: { !$0.isHidden })
+    }
+    #else
+    /// Convenience for grabbing the key or main window as a presentation anchor on
+    /// macOS, or else any visible window that can become key. That last condition
+    /// leaves out the window behind a menu bar icon.
     public static func keyWindowAnchor() -> ASPresentationAnchor? {
         NSApplication.shared.keyWindow
             ?? NSApplication.shared.mainWindow
-            ?? NSApplication.shared.windows.first(where: { $0.isVisible && !$0.isMiniaturized })
+            ?? NSApplication.shared.windows.first(where: { $0.isVisible && !$0.isMiniaturized && $0.canBecomeKey })
     }
     #endif
 }
@@ -672,7 +770,7 @@ public final class PasskeyManager {
 /// Most WebAuthn servers hand back challenges and user IDs as Base64URL
 /// strings in a JSON payload. These overloads decode them for you and throw
 /// `.invalidChallenge` / `.invalidUserID` / `.invalidCredentialID` on
-/// malformed input, rather than requiring every call site to force-unwrap
+/// malformed or empty input, rather than requiring every call site to force-unwrap
 /// `Base64URL.decode(_:)` itself.
 @available(iOS 16.0, macOS 13.0, visionOS 1.0, *)
 public extension PasskeyManager {
@@ -681,8 +779,8 @@ public extension PasskeyManager {
     /// challenge, user ID and excluded credential ID strings automatically.
     ///
     /// Throws ``PasskeyError/invalidChallenge``, ``PasskeyError/invalidUserID``
-    /// or ``PasskeyError/invalidCredentialID`` if the corresponding input
-    /// cannot be decoded. All other parameters and behavior are identical to
+    /// or ``PasskeyError/invalidCredentialID`` if the corresponding input is
+    /// empty or cannot be decoded. All other parameters and behavior are identical to
     /// the `Data`-based ``register(relyingPartyIdentifier:userName:userID:challenge:userVerification:attestation:excludedCredentialIDs:anchor:)``.
     func register(
         relyingPartyIdentifier: String,
@@ -694,12 +792,8 @@ public extension PasskeyManager {
         excludedCredentialIDsBase64URL: [String] = [],
         anchor: ASPresentationAnchor
     ) async throws -> PasskeyRegistrationResult {
-        guard let challenge = Base64URL.decode(challengeBase64URL) else {
-            throw PasskeyError.invalidChallenge
-        }
-        guard let userID = Base64URL.decode(userIDBase64URL) else {
-            throw PasskeyError.invalidUserID
-        }
+        let challenge = try Self.decode(challengeBase64URL, orThrow: .invalidChallenge)
+        let userID = try Self.decode(userIDBase64URL, orThrow: .invalidUserID)
         return try await register(
             relyingPartyIdentifier: relyingPartyIdentifier,
             userName: userName,
@@ -717,23 +811,23 @@ public extension PasskeyManager {
     /// strings automatically.
     ///
     /// Throws ``PasskeyError/invalidChallenge`` or
-    /// ``PasskeyError/invalidCredentialID`` if the corresponding input cannot
-    /// be decoded. All other parameters and behavior are identical to the
-    /// `Data`-based ``signIn(relyingPartyIdentifier:challenge:allowedCredentialIDs:anchor:preferImmediatelyAvailableCredentials:)``.
+    /// ``PasskeyError/invalidCredentialID`` if the corresponding input is empty
+    /// or cannot be decoded. All other parameters and behavior are identical to the
+    /// `Data`-based ``signIn(relyingPartyIdentifier:challenge:allowedCredentialIDs:userVerification:anchor:preferImmediatelyAvailableCredentials:)``.
     func signIn(
         relyingPartyIdentifier: String,
         challengeBase64URL: String,
         allowedCredentialIDsBase64URL: [String] = [],
+        userVerification: ASAuthorizationPublicKeyCredentialUserVerificationPreference = .preferred,
         anchor: ASPresentationAnchor,
         preferImmediatelyAvailableCredentials: Bool = false
     ) async throws -> PasskeyAssertionResult {
-        guard let challenge = Base64URL.decode(challengeBase64URL) else {
-            throw PasskeyError.invalidChallenge
-        }
+        let challenge = try Self.decode(challengeBase64URL, orThrow: .invalidChallenge)
         return try await signIn(
             relyingPartyIdentifier: relyingPartyIdentifier,
             challenge: challenge,
             allowedCredentialIDs: Self.decodeCredentialIDs(allowedCredentialIDsBase64URL),
+            userVerification: userVerification,
             anchor: anchor,
             preferImmediatelyAvailableCredentials: preferImmediatelyAvailableCredentials
         )
@@ -743,31 +837,37 @@ public extension PasskeyManager {
     /// Begins a passive, AutoFill-assisted passkey request, decoding the
     /// server's Base64URL-encoded challenge string automatically.
     ///
-    /// Throws ``PasskeyError/invalidChallenge`` if `challengeBase64URL` cannot
-    /// be decoded. All other parameters and behavior are identical to the
-    /// `Data`-based ``beginAutoFillAssistedSignIn(relyingPartyIdentifier:challenge:anchor:)``.
+    /// Throws ``PasskeyError/invalidChallenge`` if `challengeBase64URL` is empty
+    /// or cannot be decoded. All other parameters and behavior are identical to the
+    /// `Data`-based ``beginAutoFillAssistedSignIn(relyingPartyIdentifier:challenge:userVerification:anchor:)``.
     func beginAutoFillAssistedSignIn(
         relyingPartyIdentifier: String,
         challengeBase64URL: String,
+        userVerification: ASAuthorizationPublicKeyCredentialUserVerificationPreference = .preferred,
         anchor: ASPresentationAnchor
     ) async throws -> PasskeyAssertionResult {
-        guard let challenge = Base64URL.decode(challengeBase64URL) else {
-            throw PasskeyError.invalidChallenge
-        }
+        let challenge = try Self.decode(challengeBase64URL, orThrow: .invalidChallenge)
         return try await beginAutoFillAssistedSignIn(
             relyingPartyIdentifier: relyingPartyIdentifier,
             challenge: challenge,
+            userVerification: userVerification,
             anchor: anchor
         )
     }
     #endif
 
     private static func decodeCredentialIDs(_ strings: [String]) throws -> [Data] {
-        try strings.map { string in
-            guard let data = Base64URL.decode(string) else {
-                throw PasskeyError.invalidCredentialID
-            }
-            return data
+        try strings.map { try decode($0, orThrow: .invalidCredentialID) }
+    }
+
+    /// Decodes a server-supplied value. An empty string is valid Base64URL but
+    /// never a usable challenge or identifier, so it is rejected as well.
+    private static func decode(_ string: String, orThrow error: PasskeyError) throws -> Data {
+        guard let data = Base64URL.decode(string), !data.isEmpty else {
+            throw error
         }
+        return data
     }
 }
+
+#endif
