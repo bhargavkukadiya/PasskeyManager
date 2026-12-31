@@ -42,12 +42,12 @@ Handles registration, explicit sign-in, and passive AutoFill (Conditional UI) wi
 
 Add the dependency to your `Package.swift`:
 
-These examples target `2.0.0`, except where a comment says "after 2.0.0": those need `main` until the next release (see [Changes since 2.0.0](#changes-since-200)). `2.0.0` includes breaking API changes. If you're upgrading from `1.0.0`, follow the [migration guide](#migrating-from-100-to-200).
+These examples target `3.0.0`, which includes breaking API changes. If you're upgrading from `2.0.0`, follow the [migration guide](#migrating-from-200-to-300). From `1.0.0`, follow [that version's guide](#migrating-from-100-to-200) as well.
 
 **Option 1: Tagged release**
 ```swift
 dependencies: [
-    .package(url: "https://github.com/bhargavkukadiya/PasskeyManager.git", from: "2.0.0")
+    .package(url: "https://github.com/bhargavkukadiya/PasskeyManager.git", from: "3.0.0")
 ]
 ```
 
@@ -70,9 +70,7 @@ Alternatively, you can drag and drop `Sources/PasskeyManager/PasskeyManager.swif
 
 With a lower deployment target, guard calls to `PasskeyManager` with `if #available(iOS 16.0, macOS 13.0, visionOS 1.0, *)`. `PasskeyCapability.isSupported` reports OS availability only; it doesn't check saved passkeys, credential provider setup, or Associated Domains configuration.
 
-### Changes since 2.0.0
-
-These are on `main` and not yet in a tagged release:
+### Migrating from 2.0.0 to 3.0.0
 
 - `signIn(...)` and `beginAutoFillAssistedSignIn(...)` accept `userVerification:`, defaulting to `.preferred` as before.
 - `keyWindowAnchor(in:)` returns the window of a specific `UIWindowScene`.
@@ -153,7 +151,7 @@ Call `PasskeyManager` and its window helper from the main actor, for example fro
 **Apps with several windows:** when more than one of your app's windows is in the foreground (Split View, Stage Manager, visionOS), `keyWindowAnchor()` can't tell which one the user is signing in from. Pass that view's own window instead, or look it up from its scene:
 
 ```swift
-// In the sign-in view controller (keyWindowAnchor(in:) is available after 2.0.0)
+// In the sign-in view controller
 guard let scene = view.window?.windowScene,
       let anchor = PasskeyManager.keyWindowAnchor(in: scene) else { return }
 ```
@@ -193,7 +191,7 @@ guard let anchor = PasskeyManager.keyWindowAnchor() else { return }
 let result = try await PasskeyManager.shared.signIn(
     relyingPartyIdentifier: "example.com",
     challengeBase64URL: serverResponse.challenge,
-    userVerification: .preferred, // Optional, after 2.0.0: match your server's userVerification value
+    userVerification: .preferred, // Optional: match your server's userVerification value
     anchor: anchor
 )
 
